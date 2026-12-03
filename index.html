@@ -171,6 +171,7 @@ td.mono{white-space:nowrap}
       <button data-v="inventaire">Inventaire</button>
       <button data-v="equipements">Équipements</button>
       <button data-v="carburant">Carburant</button>
+      <button data-v="utilisateurs" id="nav-users" hidden>Utilisateurs</button>
       <button data-v="parametres">Paramètres</button>
     </nav>
     <div class="rail-foot"><span id="who"></span><span id="sync">Connexion…</span><button id="logout" type="button">Déconnexion</button></div>
@@ -283,7 +284,10 @@ async function start(){
   if(!rec && ['kidjo.franck@naturebrique.com','franck.kidjo@naturebrique.com'].includes((user.email||'').toLowerCase())) rec={nom:'Franck Victor KIDJO', role:'admin', actif:true};
   if(!rec) return denied(auth,"Votre compte ("+user.email+") n'est pas enregistré dans la liste des utilisateurs. Un administrateur peut l'ajouter depuis l'ERP.");
   if(rec.actif===false) return denied(auth,"Votre accès a été désactivé par un administrateur de Nature Brique.");
-  S.user={uid:user.uid, email:user.email, nom:rec.nom||user.email}; S.role=rec.role||'lecture';
+  S.user={uid:user.uid, email:user.email, nom:rec.nom||user.email}; S.role=rec.roleStock||rec.role||'lecture'; S.erpAdmin=rec.role==='admin';
+  if(S.role==='aucun') return denied(auth,"Votre compte n'a pas accès à la gestion de stock. Demandez à un administrateur de Nature Brique de vous donner un droit.");
+  if(!['admin','utilisateur','lecture'].includes(S.role)) S.role='lecture';
+  if(S.erpAdmin) $('#nav-users').hidden=false;
   S.signOut=()=>auth.signOut().then(()=>location.reload());
   boot();
 }
@@ -722,6 +726,62 @@ function formCarb(c){
   setTimeout(()=>{ (c.equipementId?fm.litres:fm.eq).focus(); },50);
 }
 
+
+/* ---------- Utilisateurs du stock (collection « utilisateurs » partagée avec l'ERP) ---------- */
+const RS = {admin:'Administrateur du stock', utilisateur:'Lecture et écriture', lecture:'Lecture seule', aucun:'Pas d\'accès au stock'};
+const RS_DESC = {admin:'tout, y compris suppressions, équipements, paramètres', utilisateur:'entrées, sorties, pleins, inventaires, articles', lecture:'consultation seulement', aucun:'ne peut pas ouvrir le stock'};
+const stockRoleOf = u => u.roleStock || u.role || 'lecture';
+function loadUsers(){
+  if(S.usersSub) return; S.usersSub=1;
+  db.collection('utilisateurs').onSnapshot(s=>{ S.users=s.docs.map(d=>({uid:d.id,...d.data()})).sort((a,b)=>(a.nom||a.email||'').localeCompare(b.nom||b.email||'')); render(); },
+    e=>{ S.usersErr=e.code||e.message; render(); });
+}
+VIEWS.utilisateurs = A => {
+  if(!S.erpAdmin) return header('Utilisateurs','')+'<div class="banner">Seuls les administrateurs de Nature Brique peuvent gérer les utilisateurs.</div>';
+  loadUsers();
+  if(S.usersErr) return header('Utilisateurs','')+`<div class="banner crit">Lecture de la liste impossible (${esc(S.usersErr)}). Vérifiez que les règles Firestore ont été mises à jour.</div>`;
+  if(!S.users) return '<p class="empty">Chargement…</p>';
+  const U=S.users;
+  return header('Utilisateurs', 'Qui peut ouvrir la gestion de stock, et avec quels droits', `<button class="btn primary" data-act="new-user">+ Nouvel utilisateur</button>`) +
+  `<div class="banner info">Les comptes sont communs avec l'ERP (même e-mail, même mot de passe). Le droit sur le stock se règle ici, indépendamment du rôle dans l'ERP. Un compte créé ici est « stock uniquement » : il n'a pas accès aux données de l'ERP.</div>
+  <div class="card"><div class="tw"><table><thead><tr><th>Nom</th><th>E-mail</th><th>Droit sur le stock</th><th>Accès</th><th>État</th><th></th></tr></thead>
+  <tbody>${U.map(u=>{ const r=stockRoleOf(u), me=u.uid===S.user.uid;
+    return `<tr><td>${esc(u.nom||'—')}${me?' <span class="pill acc">vous</span>':''}</td><td class="mono">${esc(u.email||'')}</td>
+    <td><select class="in" style="width:auto" data-urole="${u.uid}" ${me?'disabled title="Vous ne pouvez pas modifier vos propres droits"':''}>${Object.entries(RS).map(([k,v])=>`<option value="${k}" ${k===r?'selected':''}>${v}</option>`).join('')}</select><div class="hint">${RS_DESC[r]||''}</div></td>
+    <td>${u.stockSeul?'<span class="pill">Stock uniquement</span>':`<span class="pill good">ERP + stock</span><div class="hint">rôle ERP : ${esc(u.role||'—')}</div>`}</td>
+    <td>${u.actif===false?'<span class="pill crit">Désactivé</span>':'<span class="pill good">Actif</span>'}</td>
+    <td>${u.email?`<button class="btn sm ghost" data-act="reset-user:${u.uid}" title="Envoyer un e-mail pour choisir un nouveau mot de passe">Mot de passe…</button>`:''}</td></tr>`; }).join('')}</tbody></table></div>
+  <p class="hint">« Lecture et écriture » : peut enregistrer des entrées, des sorties, des pleins de carburant et des inventaires. « Lecture seule » : voit tout mais ne peut rien modifier. Un compte désactivé dans l'ERP ne peut plus se connecter nulle part.</p></div>`;
+};
+VIEWS.utilisateurs.after = () => document.querySelectorAll('[data-urole]').forEach(s=>s.onchange=async()=>{
+  const u=S.users.find(x=>x.uid===s.dataset.urole);
+  try{ await db.doc('utilisateurs/'+u.uid).update({roleStock:s.value, majStockPar:S.user.nom, majStockLe:Date.now()}); toast(`${u.nom||u.email} : ${RS[s.value]}`); }
+  catch(e){ alert(e.code==='permission-denied'?'Modification refusée : les règles Firestore ne le permettent pas.':(e.message||e)); render(); } });
+function secondaryAuth(){
+  const app=firebase.apps.find(a=>a.name==='creation') || firebase.initializeApp(window.FIREBASE_CONFIG,'creation');
+  return app.auth();
+}
+function formUser(){
+  dialog(`<h2>Nouvel utilisateur du stock</h2><div class="grid2">
+    <label class="f">Nom et prénom *<input class="in" name="nom" required placeholder="ex. Koffi Mensah"></label>
+    <label class="f">Adresse e-mail *<input class="in" name="email" type="email" required placeholder="ex. koffi@naturebrique.com"></label>
+    <label class="f span2">Droit sur le stock *<select class="in" name="rs">${['utilisateur','lecture','admin'].map(k=>`<option value="${k}">${RS[k]} — ${RS_DESC[k]}</option>`).join('')}</select></label></div>
+    <p class="hint">Le compte est créé, puis la personne reçoit un e-mail pour choisir son mot de passe (pensez à vérifier les courriers indésirables). Elle se connecte ensuite sur la page du stock avec cet e-mail.</p>`,
+  async (f,er)=>{
+    const email=f.email.value.trim().toLowerCase(), nom=f.nom.value.trim();
+    const ex=(S.users||[]).find(u=>(u.email||'').toLowerCase()===email);
+    if(ex) throw new Error(`Ce compte existe déjà (${ex.nom||email}). Changez simplement son droit dans la liste.`);
+    const sa=secondaryAuth(); let cred;
+    const pwd=Array.from(crypto.getRandomValues(new Uint8Array(18)),b=>'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b%56]).join('')+'#7';
+    try{ cred=await sa.createUserWithEmailAndPassword(email, pwd); }
+    catch(e){ if(e.code==='auth/email-already-in-use') throw new Error("Cette adresse a déjà un compte de connexion, mais il n'est pas dans la liste des utilisateurs. Ajoutez-le depuis l'ERP, ou utilisez une autre adresse."); if(e.code==='auth/invalid-email') throw new Error('Adresse e-mail invalide.'); throw e; }
+    await db.doc('utilisateurs/'+cred.user.uid).set({nom, email, role:'lecture', roleStock:f.rs.value, stockSeul:true, actif:true, creePar:S.user.nom, creeLe:Date.now()});
+    try{ await sa.sendPasswordResetEmail(email); }catch(e){}
+    await sa.signOut();
+    toast(`Compte créé : un e-mail a été envoyé à ${email}`);
+  });
+}
+
 /* Paramètres */
 VIEWS.parametres = A => {
   const c=S.cfg; const ta=(k,l)=>`<label class="f">${l}<textarea class="in" rows="5" data-p="${k}" ${isAdmin()?'':'disabled'}>${esc((c[k]||[]).join('\n'))}</textarea></label>`;
@@ -734,7 +794,7 @@ VIEWS.parametres = A => {
   <div class="card"><h2>Listes</h2><div class="grid2">${ta('categories','Catégories')}${ta('emplacements','Emplacements (magasins)')}${ta('unites','Unités')}${ta('motifsSortie','Motifs de sortie')}${ta('motifsEntree','Motifs d\'entrée')}${ta('travauxCarburant','Types de travaux (carburant)')}</div>
    <p class="hint">« Transfert vers un autre magasin » et « Retour fournisseur » ne comptent pas comme consommation dans l'analyse.</p></div>
   ${isAdmin()?`<div class="card"><h2>Liste de départ</h2><p class="hint">Crée une liste d'équipements types d'une briqueterie (à renommer ou supprimer ensuite). Les catégories types sont déjà proposées ci-dessus.</p><div><button class="btn" data-act="seed">Créer la liste de départ</button></div></div>`:''}
-  <div class="card"><h2>Comptes</h2><p class="hint">Les comptes et les rôles sont ceux de la plateforme ERP : un administrateur les crée et les modifie dans l'ERP. Rôle « lecture » : consultation seule ; « utilisateur » : entrées, sorties, inventaires et articles ; « admin » : tout, y compris suppressions, équipements et paramètres.</p></div>`;
+  <div class="card"><h2>Comptes</h2><p class="hint">Les comptes sont ceux de la plateforme ERP. Un administrateur crée les comptes du stock et règle leurs droits dans le menu <b>Utilisateurs</b>. Rôle « lecture » : consultation seule ; « utilisateur » : entrées, sorties, inventaires et articles ; « admin » : tout, y compris suppressions, équipements et paramètres.</p></div>`;
 };
 
 /* ---------- formulaires ---------- */
@@ -891,6 +951,8 @@ async function act(a){
   if(k==='new-eq') return formEq();
   if(k==='edit-eq') return formEq(eqById(id));
   if(k==='new-carb') return formCarb();
+  if(k==='new-user') return formUser();
+  if(k==='reset-user'){ const u=S.users.find(x=>x.uid===id); if(!confirm(`Envoyer à ${u.email} un e-mail pour choisir un nouveau mot de passe ?`)) return; await firebase.auth().sendPasswordResetEmail(u.email); toast('E-mail envoyé à '+u.email); return; }
   if(k==='edit-carb') return formCarb(S.carb.find(x=>x.id===id));
   if(k==='del-art'){ const a=artById(id); const n=S.mvts.filter(m=>m.articleId===id).length;
     if(n){ if(!confirm(`« ${a.designation} » a ${n} mouvement(s). Il sera désactivé (masqué) pour garder l'historique. Continuer ?`)) return; await db.collection('stock_articles').doc(id).update({actif:false}); toast('Article désactivé'); }

@@ -123,6 +123,8 @@ tbody tr.click:hover{background:var(--surface-2)}
 .vbars .c{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;gap:3px;min-width:0}
 .vbars .c i{display:block;width:100%;max-width:38px;background:var(--bar);border-radius:3px 3px 0 0;min-height:1px}
 .vbars .c small{font-size:.68rem;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.lchart{width:100%;height:auto;display:block}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:.82rem;color:var(--ink-2)}.legend span{display:inline-flex;align-items:center;gap:6px}.legend i{width:14px;height:3px;border-radius:2px;display:inline-block}
 .vlabs{display:flex;gap:6px}.vlabs span{flex:1;text-align:center;font-size:.72rem;color:var(--muted);min-width:0;overflow:hidden}
 
 dialog{border:0;border-radius:12px;padding:0;background:var(--surface);color:var(--ink);box-shadow:var(--shadow);width:min(640px,94vw)}
@@ -168,6 +170,7 @@ td.mono{white-space:nowrap}
       <button data-v="commandes">À commander <span class="count" id="cnt-cmd"></span></button>
       <button data-v="inventaire">Inventaire</button>
       <button data-v="equipements">Équipements</button>
+      <button data-v="carburant">Carburant</button>
       <button data-v="parametres">Paramètres</button>
     </nav>
     <div class="rail-foot"><span id="who"></span><span id="sync">Connexion…</span><button id="logout" type="button">Déconnexion</button></div>
@@ -190,7 +193,7 @@ window.FIREBASE_CONFIG = {
 </script>
 <script>/* Nature Brique — Gestion de stock du matériel et des pièces de rechange
    Firebase (même projet et mêmes comptes que l'ERP) : collections stock_articles,
-   stock_mouvements, stock_equipements, stock_config. */
+   stock_mouvements, stock_equipements, stock_config, stock_carburant. */
 (function(){
 'use strict';
 
@@ -231,6 +234,7 @@ const DEFAULTS = {
   unites: ['pièce','jeu','kit','m','kg','litre','rouleau','boîte'],
   motifsSortie: ['Usure','Casse / panne','Maintenance préventive','Consommation courante','Transfert vers un autre magasin','Perte / vol','Retour fournisseur'],
   motifsEntree: ['Achat','Retour de réparation','Transfert depuis un autre magasin','Don / récupération'],
+  travauxCarburant: ['Chargement d\'argile','Alimentation de la production','Terrassement / décapage de carrière','Transport d\'argile et de matériaux','Livraison de briques','Manutention sur le parc','Production d\'électricité (groupe)','Pompage d\'eau','Chantier extérieur','Déplacement / mission','Autre'],
   horizonJours: 180, couvertureJours: 90, alerteJours: 30
 };
 const NON_CONSO = ['Transfert vers un autre magasin','Retour fournisseur'];
@@ -239,7 +243,7 @@ const USINES = ['Ancienne usine','Nouvelle usine','Les deux usines'];
 const ETATS_EQ = ['En service','En panne','À l\'arrêt','Réformé'];
 
 /* ---------- état ---------- */
-const S = { user:null, role:'lecture', arts:[], mvts:[], eqs:[], cfg:{...DEFAULTS}, view:'dash', q:'', filt:{}, horizon:null, loaded:{a:0,m:0,e:0} };
+const S = { user:null, role:'lecture', arts:[], mvts:[], eqs:[], carb:[], cfg:{...DEFAULTS}, view:'dash', q:'', filt:{}, horizon:null, loaded:{a:0,m:0,e:0,c:0} };
 let db, FV;
 const canWrite = () => S.role==='admin' || S.role==='utilisateur';
 const isAdmin = () => S.role==='admin';
@@ -294,6 +298,7 @@ function boot(){
   db.collection('stock_articles').onSnapshot(s=>{ S.arts=s.docs.map(d=>({id:d.id,...d.data()})); S.loaded.a=1; render(); }, fail);
   db.collection('stock_mouvements').onSnapshot(s=>{ S.mvts=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=> (b.date||'').localeCompare(a.date||'') || (b.ts||0)-(a.ts||0)); S.loaded.m=1; render(); }, fail);
   db.collection('stock_equipements').onSnapshot(s=>{ S.eqs=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(a.nom||'').localeCompare(b.nom||'')); S.loaded.e=1; render(); }, fail);
+  db.collection('stock_carburant').onSnapshot(s=>{ S.carb=s.docs.map(d=>({id:d.id,...d.data()})); S.loaded.c=1; S.carbDenied=0; render(); }, e=>{ if(e.code==='permission-denied'){ S.carbDenied=1; S.loaded.c=1; render(); } else fail(e); });
   db.doc('stock_config/params').onSnapshot(s=>{ S.cfg={...DEFAULTS,...(s.exists?s.data():{})}; render(); }, fail);
   document.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>go(b.dataset.v));
   $('#menu').onclick=()=>$('.rail').classList.toggle('open');
@@ -562,6 +567,161 @@ VIEWS.equipements = A => {
   <p class="hint">Valeur nette : prix d'achat diminué de l'amortissement linéaire depuis la mise en service. « Pièces / an en % du prix » : coût des pièces de la période ramené à une année, comparé au prix d'achat. Au-delà de 20 %, la machine coûte cher à entretenir : à surveiller ou à remplacer.</p></div>`;
 };
 
+
+/* ---------- Carburant (gasoil / essence des engins) ---------- */
+const CARBS = ['Gasoil','Essence'];
+const CURVE_COLORS = ['#a8401d','#2f6db5','#0f8a6b','#c28a00','#7a4fb0','#d1497a','#5b6770','#3aa0b8'];
+const eqUnit = e => (e&&e.compteurUnite)==='km' ? 'km' : (e&&e.compteurUnite)==='aucun' ? '' : 'h';
+const rateUnit = u => u==='km' ? 'L/100 km' : 'L/h';
+const rateVal = (L, w, u) => w>0 ? (u==='km' ? L/w*100 : L/w) : null;
+const mondayOf = iso => { const d=new Date(iso+'T12:00:00'); const k=(d.getDay()+6)%7; d.setDate(d.getDate()-k); return d.toISOString().slice(0,10); };
+const isoWeek = iso => { const d=new Date(iso+'T12:00:00'); d.setDate(d.getDate()+3-((d.getDay()+6)%7)); const y=new Date(d.getFullYear(),0,4,12); return 1+Math.round(((d-y)/864e5-3+((y.getDay()+6)%7))/7); };
+const pKey = (iso, g) => g==='sem' ? mondayOf(iso) : g==='an' ? iso.slice(0,4) : iso.slice(0,7);
+function periodes(g){
+  const t=today(), out=[];
+  if(g==='sem'){ const m=mondayOf(t); for(let i=11;i>=0;i--){ const k=addDays(m,-7*i); out.push({k, l:'S'+isoWeek(k), t:'Semaine du '+fdate(k), v:0}); } }
+  else if(g==='an'){ const y=+t.slice(0,4); for(let i=4;i>=0;i--) out.push({k:String(y-i), l:String(y-i), t:'Année '+(y-i), v:0}); }
+  else { const d=new Date(t+'T12:00:00'); d.setDate(1); for(let i=11;i>=0;i--){ const x=new Date(d.getFullYear(), d.getMonth()-i, 1, 12); const k=x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0'); out.push({k, l:MOIS[x.getMonth()]+' '+String(x.getFullYear()).slice(2), t:MOIS[x.getMonth()]+' '+x.getFullYear(), v:0}); } }
+  return out;
+}
+/* Pour chaque plein : travail effectué (heures ou km) = valeur saisie, sinon écart de compteur avec le plein suivant du même engin. */
+function carbCalc(){
+  const by={};
+  for(const r of S.carb){ (by[r.equipementId||'_']=by[r.equipementId||'_']||[]).push(r); }
+  const rows=[];
+  for(const id in by){
+    const L=by[id].sort((a,b)=>(a.date||'').localeCompare(b.date||'')||num(a.compteur)-num(b.compteur)||(a.ts||0)-(b.ts||0));
+    const u=eqUnit(eqById(id));
+    L.forEach((r,i)=>{ const nx=L.slice(i+1).find(x=>num(x.compteur)>0); const c=num(r.compteur);
+      let w=null, src='';
+      if(num(r.heures)>0){ w=num(r.heures); src='saisi'; }
+      else if(c>0 && nx && num(nx.compteur)>c){ w=num(nx.compteur)-c; src='compteur'; }
+      const anomalie = c>0 && nx && num(nx.compteur)<c;
+      rows.push({r, id, u, w, src, anomalie, rate:rateVal(num(r.litres), w, u), cout:num(r.litres)*num(r.prixLitre)});
+    });
+  }
+  return rows.sort((a,b)=>(b.r.date||'').localeCompare(a.r.date||'')||(b.r.ts||0)-(a.r.ts||0));
+}
+function lineChart(series, labels, fmt){
+  const W=720,H=240,pl=54,pr=14,pt=14,pb=30, n=labels.length;
+  const mx=Math.max(1,...series.flatMap(s=>s.v)); const step=Math.pow(10,Math.floor(Math.log10(mx))); const top=Math.ceil(mx/step)*step||1;
+  const x=i=> pl + (n<=1?0:(W-pl-pr)*i/(n-1)), y=v=> pt+(H-pt-pb)*(1-v/top);
+  let g=''; for(let k=0;k<=4;k++){ const v=top*k/4; g+=`<line x1="${pl}" x2="${W-pr}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${pl-6}" y="${y(v)+4}" text-anchor="end" font-size="11" fill="var(--muted)">${esc(fmt(v))}</text>`; }
+  labels.forEach((l,i)=>{ if(n>8 && i%2 && i!==n-1) return; g+=`<text x="${x(i)}" y="${H-10}" text-anchor="middle" font-size="11" fill="var(--muted)">${esc(l)}</text>`; });
+  const p=series.map((s,j)=>{ const c=CURVE_COLORS[j%CURVE_COLORS.length];
+    return `<polyline fill="none" stroke="${c}" stroke-width="2.2" stroke-linejoin="round" points="${s.v.map((v,i)=>x(i)+','+y(v)).join(' ')}"/>`+s.v.map((v,i)=>`<circle cx="${x(i)}" cy="${y(v)}" r="3" fill="${c}"><title>${esc(s.n)} · ${esc(labels[i])} : ${esc(fmt(v))} L</title></circle>`).join(''); }).join('');
+  const leg=series.map((s,j)=>`<span><i style="background:${CURVE_COLORS[j%CURVE_COLORS.length]}"></i>${esc(s.n)}</span>`).join('');
+  return `<svg class="lchart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Courbes de consommation">${g}${p}</svg><div class="legend">${leg}</div>`;
+}
+
+VIEWS.carburant = A => {
+  if(S.carbDenied) return header('Carburant','Gasoil et essence des engins') + `<div class="banner crit"><b>Accès aux données carburant refusé.</b> Ajoutez la ligne <span class="mono">stock_carburant</span> dans les règles Firestore (console Firebase → Firestore → Règles), puis rechargez la page.</div>`;
+  if(!S.loaded.c) return '<p class="empty">Chargement…</p>';
+  const F=S.filt, g=F.cg||'mois', feq=F.ceq||'', fc=F.cc||'';
+  const all=carbCalc(); const R=all.filter(x=>(!feq||x.id===feq)&&(!fc||x.r.carburant===fc));
+  const t=today(), from=addDays(t,-364), yr=t.slice(0,4), wk=mondayOf(t), mo=t.slice(0,7);
+  // totaux
+  const sum=(arr,f)=>arr.reduce((s,x)=>s+f(x),0);
+  const R12=R.filter(x=>x.r.date>=from);
+  const Lw=sum(R.filter(x=>x.r.date>=wk),x=>num(x.r.litres)), Lm=sum(R.filter(x=>(x.r.date||'').startsWith(mo)),x=>num(x.r.litres)), Ly=sum(R.filter(x=>(x.r.date||'').startsWith(yr)),x=>num(x.r.litres));
+  const Cm=sum(R.filter(x=>(x.r.date||'').startsWith(mo)),x=>x.cout), C12=sum(R12,x=>x.cout);
+  // par période
+  const P=periodes(g); for(const x of R){ const p=P.find(p=>p.k===pKey(x.r.date||'',g)); if(p) p.v+=num(x.r.litres); }
+  // par engin
+  const E={}; for(const x of all){ if(fc && x.r.carburant!==fc) continue; const e=E[x.id]=E[x.id]||{id:x.id,u:x.u,L12:0,Ly:0,n:0,first:null,Lw:0,W:0,c12:0,last:null,carbs:new Set()};
+    e.carbs.add(x.r.carburant||'Gasoil');
+    if(!e.last || (x.r.date||'')>(e.last.date||'') || ((x.r.date||'')===(e.last.date||'') && num(x.r.compteur)>num(e.last.compteur))) e.last=x.r;
+    if((x.r.date||'').startsWith(yr)) e.Ly+=num(x.r.litres);
+    if(x.r.date<from) continue; e.L12+=num(x.r.litres); e.n++; e.c12+=x.cout; if(!e.first||x.r.date<e.first) e.first=x.r.date;
+    if(x.w>0){ e.Lw+=num(x.r.litres); e.W+=x.w; } }
+  const EL=Object.values(E).map(e=>{ const span=e.first?Math.max(7,daysBetween(e.first,t)+1):365; return {...e, hebdo:e.L12/span*7, mens:e.L12/span*30.44, ann:e.L12/span*365, rate:rateVal(e.Lw,e.W,e.u)}; }).sort((a,b)=>b.L12-a.L12);
+  // courbes par engin (6 plus gros consommateurs)
+  const top=(feq?EL.filter(e=>e.id===feq):EL).slice(0,6);
+  const series=top.map(e=>{ const v=P.map(p=>sum(all.filter(x=>x.id===e.id&&(!fc||x.r.carburant===fc)&&pKey(x.r.date||'',g)===p.k),x=>num(x.r.litres))); return {n:eqName(e.id), v}; });
+  // par travaux
+  const tv={}; for(const x of R12){ const k=x.r.travaux||'Non précisé'; tv[k]=(tv[k]||0)+num(x.r.litres); }
+  const lit=v=>nf0.format(v)+' L';
+  const seg=(k,arr,cur)=>`<div class="seg">${arr.map(([v,l])=>`<button aria-pressed="${cur===v}" data-cf="${k}" data-cv="${v}">${l}</button>`).join('')}</div>`;
+  const engins=S.eqs.filter(e=>e.carburant!=='Aucun'&&e.etat!=='Réformé');
+  const J=R.slice(0, S.filt.call?R.length:30);
+  return header('Carburant', 'Approvisionnement en gasoil et essence des engins : chargeuses, pelles, camions, groupes électrogènes…',
+    `<button class="btn" data-act="export-carb">Exporter</button><button class="btn" onclick="print()">Imprimer</button>`+wBtn('+ Plein / distribution','new-carb')) +
+  (S.carb.length?'':`<div class="banner info">Aucun plein enregistré. À chaque distribution, notez le compteur de l'engin (heures ou km), la quantité servie et les travaux prévus. Les heures de travail se calculent toutes seules d'un plein au suivant, à partir du compteur. ${isAdmin()?'Dans <b>Équipements</b>, indiquez pour chaque engin son carburant et son type de compteur.':''}</div>`) +
+  `<div class="card noprint"><div class="row">
+     <select class="in" style="width:auto" data-f="ceq"><option value="">Tous les engins</option>${engins.map(e=>`<option value="${e.id}" ${e.id===feq?'selected':''}>${esc(e.nom)}</option>`).join('')}</select>
+     <select class="in" style="width:auto" data-f="cc"><option value="">Gasoil et essence</option>${CARBS.map(c=>`<option ${c===fc?'selected':''}>${c}</option>`).join('')}</select>
+     ${seg('cg',[['sem','Par semaine'],['mois','Par mois'],['an','Par année']],g)}</div></div>
+  <div class="kpis">
+    <div class="kpi"><b>${lit(Lw)}</b><span>cette semaine</span></div>
+    <div class="kpi"><b>${lit(Lm)}</b><span>ce mois-ci · ${fcfa(Cm)}</span></div>
+    <div class="kpi"><b>${lit(Ly)}</b><span>depuis le 1er janvier ${yr}</span></div>
+    <div class="kpi"><b>${kfmt(C12)}</b><span>coût sur 12 mois (F CFA)</span></div>
+  </div>
+  <div class="card"><div class="card-h"><h2>Litres consommés ${g==='sem'?'par semaine (12 semaines)':g==='an'?'par année (5 ans)':'par mois (12 mois)'}</h2></div>${vbars(P, v=>nf0.format(v))}</div>
+  <div class="card"><div class="card-h"><h2>Courbes de consommation par engin</h2><span class="hint">litres ${g==='sem'?'par semaine':g==='an'?'par année':'par mois'}${feq?'':' · 6 plus gros consommateurs'}</span></div>${series.length?lineChart(series, P.map(p=>p.l), v=>nf0.format(v)):'<p class="empty">Pas encore de données.</p>'}</div>
+  <div class="card"><div class="card-h"><h2>Consommation par engin</h2><span class="hint">moyennes calculées sur les 12 derniers mois (ou depuis le premier plein s'il est plus récent)</span></div>
+   <div class="tw"><table><thead><tr><th>Engin</th><th>Carburant</th><th class="r">Pleins</th><th class="r">Moy. / semaine</th><th class="r">Moy. / mois</th><th class="r">Prévision / an</th><th class="r">Année ${yr}</th><th class="r">Travail mesuré</th><th class="r">Consommation</th><th class="r">Coût 12 mois</th><th class="r">Dernier compteur</th></tr></thead>
+   <tbody>${EL.map(e=>`<tr class="click" data-ceq="${e.id}"><td>${esc(eqName(e.id))}</td><td>${esc([...e.carbs].join(', '))}</td><td class="r">${e.n}</td><td class="r">${lit(e.hebdo)}</td><td class="r">${lit(e.mens)}</td><td class="r">${lit(e.ann)}</td><td class="r">${lit(e.Ly)}</td><td class="r">${e.W?nf0.format(e.W)+' '+(e.u||'h'):'—'}</td><td class="r">${e.rate!=null?'<b>'+nf1.format(e.rate)+'</b> '+rateUnit(e.u):'—'}</td><td class="r">${fcfa(e.c12)}</td><td class="r">${e.last&&num(e.last.compteur)?nf0.format(num(e.last.compteur))+' '+(e.u||''):'—'}<div class="hint">${e.last?fdate(e.last.date):''}</div></td></tr>`).join('')||'<tr><td colspan="11" class="empty">Aucun plein.</td></tr>'}</tbody></table></div>
+   <p class="hint">Consommation = litres servis ÷ heures (ou km) effectuées. Les heures d'un plein sont l'écart entre son compteur et celui du plein suivant, sauf si elles ont été saisies. Le dernier plein de chaque engin n'entre dans ce calcul qu'au plein suivant. Cliquez sur un engin pour filtrer.</p></div>
+  <div class="cols">
+    <div class="card"><h2>Litres par engin (12 mois)</h2>${hbars(EL.filter(e=>e.L12>0).map(e=>({l:eqName(e.id),v:e.L12})), lit)}</div>
+    <div class="card"><h2>Litres par type de travaux (12 mois)</h2>${hbars(Object.entries(tv).map(([l,v])=>({l,v})).sort((a,b)=>b.v-a.v), lit)}</div>
+  </div>
+  <div class="card"><div class="card-h"><h2>Journal des pleins${feq?' · '+esc(eqName(feq)):''}</h2><span class="hint">${R.length} enregistrement(s)</span></div>
+   <div class="tw"><table><thead><tr><th>Date</th><th>Engin</th><th>Carburant</th><th class="r">Compteur</th><th class="r">Litres</th><th class="r">Prix / L</th><th class="r">Montant</th><th class="r">Travail</th><th class="r">Conso.</th><th>Travaux</th><th>Servi à</th><th></th></tr></thead>
+   <tbody>${J.map(x=>`<tr><td>${fdate(x.r.date)}</td><td>${esc(eqName(x.id))}</td><td>${esc(x.r.carburant||'')}</td><td class="r">${num(x.r.compteur)?nf1.format(num(x.r.compteur))+' '+x.u:'—'}${x.anomalie?'<div><span class="pill crit">compteur suivant plus bas</span></div>':''}</td><td class="r"><b>${nf1.format(num(x.r.litres))}</b></td><td class="r">${x.r.prixLitre?nf0.format(num(x.r.prixLitre)):'—'}</td><td class="r">${x.cout?fcfa(x.cout):'—'}</td><td class="r">${x.w?nf1.format(x.w)+' '+(x.u||'h')+(x.src==='saisi'?'<div class="hint">saisi</div>':''):'<span class="hint">en attente</span>'}</td><td class="r">${x.rate!=null?nf1.format(x.rate)+' '+rateUnit(x.u):'—'}</td><td>${esc(x.r.travaux||'')}${x.r.detail?`<div class="hint">${esc(x.r.detail)}</div>`:''}</td><td>${esc(x.r.servi||'')}<div class="hint">saisi par ${esc(x.r.par||'')}</div></td><td>${isAdmin()?`<button class="btn sm ghost" data-act="edit-carb:${x.r.id}">Modifier</button>`:''}</td></tr>`).join('')||'<tr><td colspan="12" class="empty">Aucun plein.</td></tr>'}</tbody></table></div>
+   ${R.length>J.length?`<div><button class="btn sm" data-cf="call" data-cv="1">Afficher les ${R.length} enregistrements</button></div>`:''}</div>`;
+};
+VIEWS.carburant.after = () => {
+  document.querySelectorAll('[data-cf]').forEach(b=>b.onclick=()=>{ S.filt[b.dataset.cf]=b.dataset.cv; render(); });
+  document.querySelectorAll('tr[data-ceq]').forEach(tr=>tr.onclick=()=>{ S.filt.ceq=tr.dataset.ceq; render(); window.scrollTo(0,0); });
+};
+
+function formCarb(c){
+  const edit=!!(c&&c.id); c=c||{date:today()};
+  const engins=S.eqs.filter(e=>e.carburant!=='Aucun'&&e.etat!=='Réformé'||e.id===c.equipementId).sort((a,b)=>(a.type==='Engin'||a.type==='Énergie'?0:1)-(b.type==='Engin'||b.type==='Énergie'?0:1)||(a.nom||'').localeCompare(b.nom||''));
+  const lastPrix = carb => { const r=[...S.carb].filter(x=>x.carburant===carb&&num(x.prixLitre)>0).sort((a,b)=>(b.date||'').localeCompare(a.date||'')||(b.ts||0)-(a.ts||0))[0]; return r?num(r.prixLitre):''; };
+  const servis=[...new Set(S.carb.map(x=>x.servi).filter(Boolean))].sort();
+  dialog(`<h2>${edit?'Modifier le plein':'Plein / distribution de carburant'}</h2><div class="grid2">
+    <label class="f span2">Engin *<select class="in" name="eq" required><option value="">— Choisir —</option>${engins.map(e=>`<option value="${e.id}" ${e.id===c.equipementId?'selected':''}>${esc(e.nom)}${e.usine?' · '+esc(e.usine):''}</option>`).join('')}</select></label>
+    <label class="f">Date *<input type="date" class="in" name="date" required value="${esc(c.date||today())}" max="${today()}"></label>
+    <label class="f">Carburant *<select class="in" name="carb">${opts(CARBS, c.carburant||'Gasoil')}</select></label>
+    <label class="f">Quantité fournie (litres) *<input class="in r" name="litres" inputmode="decimal" required value="${esc(c.litres??'')}"></label>
+    <label class="f">Prix du litre (F CFA)<input class="in r" name="prix" inputmode="decimal" value="${esc(c.prixLitre??lastPrix(c.carburant||'Gasoil'))}"></label>
+    <label class="f"><span>Compteur au moment du plein (<span data-u>h</span>)</span><input class="in r" name="cpt" inputmode="decimal" value="${esc(c.compteur??'')}"><span class="hint" data-last></span></label>
+    <label class="f"><span>Heures de travail (<span data-u>h</span>)</span><input class="in r" name="heures" inputmode="decimal" value="${esc(c.heures||'')}"><span class="hint">Laisser vide : calculé au prochain plein avec le compteur</span></label>
+    <label class="f">Travaux prévus *<select class="in" name="trav" required>${opts(S.cfg.travauxCarburant||[], c.travaux, '— Choisir —')}</select></label>
+    <label class="f">Servi à (conducteur)<input class="in" name="servi" list="dl-servi" autocomplete="off" value="${esc(c.servi||'')}" placeholder="ex. Koffi, conducteur chargeuse"></label>
+    <label class="f span2">Détail des travaux / lieu<input class="in" name="detail" value="${esc(c.detail||'')}" placeholder="ex. chargement argile carrière vers nouvelle usine"></label>
+    <label class="f span2">Note<input class="in" name="note" value="${esc(c.note||'')}" placeholder="ex. bon n°, pompe, fût"></label>
+    <datalist id="dl-servi">${servis.map(p=>`<option value="${esc(p)}">`).join('')}</datalist></div>
+    ${edit&&isAdmin()?`<button type="button" class="btn danger" data-del style="align-self:flex-start">Supprimer ce plein</button>`:''}`,
+  async f=>{
+    const e=eqById(f.eq.value); if(!e) throw new Error('Choisissez un engin.');
+    const L=num(f.litres.value); if(!(L>0)) throw new Error('La quantité doit être positive.');
+    if(!f.trav.value) throw new Error('Indiquez les travaux prévus.');
+    const cpt=num(f.cpt.value), u=eqUnit(e);
+    if(u && !(cpt>0) && !(num(f.heures.value)>0)) throw new Error(`Indiquez le compteur de l'engin (${u}), ou à défaut les heures de travail.`);
+    const prev=S.carb.filter(x=>x.equipementId===e.id&&x.id!==c.id&&num(x.compteur)>0&&(x.date||'')<=f.date.value).sort((a,b)=>num(b.compteur)-num(a.compteur))[0];
+    if(cpt>0 && prev && cpt<num(prev.compteur) && !confirm(`Le compteur saisi (${nf1.format(cpt)} ${u}) est plus bas que celui du ${fdate(prev.date)} (${nf1.format(num(prev.compteur))} ${u}). Enregistrer quand même ?`)) return false;
+    if(cpt>0 && prev && u==='h'){ const jours=Math.max(1,daysBetween(prev.date,f.date.value)+1), ec=cpt-num(prev.compteur);
+      if(ec>24*jours && !confirm(`Le compteur a avancé de ${nf1.format(ec)} h en ${jours} jour(s) depuis le ${fdate(prev.date)} : c'est plus que 24 h par jour. Erreur de saisie ? Cliquez sur Annuler pour corriger, ou OK pour enregistrer quand même.`)) return false; }
+    const d={date:f.date.value, equipementId:e.id, carburant:f.carb.value, litres:L, prixLitre:num(f.prix.value), compteur:cpt, heures:num(f.heures.value), travaux:f.trav.value, detail:f.detail.value.trim(), servi:f.servi.value.trim(), note:f.note.value.trim()};
+    if(edit){ d.modifiePar=S.user.nom; d.modifieLe=Date.now(); await db.collection('stock_carburant').doc(c.id).update(d); toast('Plein modifié'); }
+    else { d.par=S.user.nom; d.uid=S.user.uid; d.ts=Date.now(); await db.collection('stock_carburant').add(d); toast('Plein enregistré'); }
+  });
+  const dl=document.querySelector('dialog'), fm=dl.querySelector('form');
+  const sync=(first)=>{ const e=eqById(fm.eq.value); const u=eqUnit(e)||'h';
+    dl.querySelectorAll('[data-u]').forEach(s=>s.textContent=u);
+    const p=e?S.carb.filter(x=>x.equipementId===e.id&&x.id!==c.id&&num(x.compteur)>0).sort((a,b)=>(b.date||'').localeCompare(a.date||'')||num(b.compteur)-num(a.compteur))[0]:null;
+    dl.querySelector('[data-last]').textContent = p ? `Dernier relevé : ${nf1.format(num(p.compteur))} ${u} le ${fdate(p.date)}` : (e&&!eqUnit(e)?'Engin sans compteur : saisissez les heures de travail':'');
+    if(!first && e && e.carburant && CARBS.includes(e.carburant)){ fm.carb.value=e.carburant; if(!edit){ const lp=lastPrix(e.carburant); if(lp) fm.prix.value=lp; } } };
+  fm.eq.onchange=()=>sync(false); fm.carb.onchange=()=>{ if(!edit){ const lp=lastPrix(fm.carb.value); fm.prix.value=lp||''; } }; sync(true);
+  const del=dl.querySelector('[data-del]');
+  if(del) del.onclick=async()=>{ if(!confirm('Supprimer définitivement ce plein ?')) return; try{ await db.collection('stock_carburant').doc(c.id).delete(); dl.close(); toast('Plein supprimé'); }catch(err){ alert(err.message||err); } };
+  setTimeout(()=>{ (c.equipementId?fm.litres:fm.eq).focus(); },50);
+}
+
 /* Paramètres */
 VIEWS.parametres = A => {
   const c=S.cfg; const ta=(k,l)=>`<label class="f">${l}<textarea class="in" rows="5" data-p="${k}" ${isAdmin()?'':'disabled'}>${esc((c[k]||[]).join('\n'))}</textarea></label>`;
@@ -571,7 +731,7 @@ VIEWS.parametres = A => {
     <label class="f">Période d'analyse par défaut (jours)<input class="in r" data-pn="horizonJours" value="${c.horizonJours}" ${isAdmin()?'':'disabled'}></label>
     <label class="f">Couverture visée après livraison (jours)<input class="in r" data-pn="couvertureJours" value="${c.couvertureJours}" ${isAdmin()?'':'disabled'}></label>
     <label class="f">Alerte « bientôt » (jours avant le point de commande)<input class="in r" data-pn="alerteJours" value="${c.alerteJours}" ${isAdmin()?'':'disabled'}></label></div></div>
-  <div class="card"><h2>Listes</h2><div class="grid2">${ta('categories','Catégories')}${ta('emplacements','Emplacements (magasins)')}${ta('unites','Unités')}${ta('motifsSortie','Motifs de sortie')}${ta('motifsEntree','Motifs d\'entrée')}</div>
+  <div class="card"><h2>Listes</h2><div class="grid2">${ta('categories','Catégories')}${ta('emplacements','Emplacements (magasins)')}${ta('unites','Unités')}${ta('motifsSortie','Motifs de sortie')}${ta('motifsEntree','Motifs d\'entrée')}${ta('travauxCarburant','Types de travaux (carburant)')}</div>
    <p class="hint">« Transfert vers un autre magasin » et « Retour fournisseur » ne comptent pas comme consommation dans l'analyse.</p></div>
   ${isAdmin()?`<div class="card"><h2>Liste de départ</h2><p class="hint">Crée une liste d'équipements types d'une briqueterie (à renommer ou supprimer ensuite). Les catégories types sont déjà proposées ci-dessus.</p><div><button class="btn" data-act="seed">Créer la liste de départ</button></div></div>`:''}
   <div class="card"><h2>Comptes</h2><p class="hint">Les comptes et les rôles sont ceux de la plateforme ERP : un administrateur les crée et les modifie dans l'ERP. Rôle « lecture » : consultation seule ; « utilisateur » : entrées, sorties, inventaires et articles ; « admin » : tout, y compris suppressions, équipements et paramètres.</p></div>`;
@@ -688,9 +848,11 @@ function formEq(e){
     <label class="f">Date d'achat / mise en service<input type="date" class="in" name="dateAchat" value="${esc(e.dateAchat||'')}"></label>
     <label class="f">Prix d'achat (F CFA)<input class="in r" name="prixAchat" inputmode="decimal" value="${esc(e.prixAchat??'')}"></label>
     <label class="f">Durée d'amortissement (années)<input class="in r" name="amortAns" inputmode="numeric" value="${esc(e.amortAns??'')}" placeholder="ex. 10"></label>
+    <label class="f">Carburant<select class="in" name="carburant">${opts(['Gasoil','Essence','Aucun'], e.carburant, '—')}</select></label>
+    <label class="f">Compteur de l'engin<select class="in" name="compteurUnite"><option value="h" ${(e.compteurUnite||'h')==='h'?'selected':''}>Heures (horamètre)</option><option value="km" ${e.compteurUnite==='km'?'selected':''}>Kilomètres</option><option value="aucun" ${e.compteurUnite==='aucun'?'selected':''}>Pas de compteur</option></select></label>
     <label class="f span2">Notes<input class="in" name="notes" value="${esc(e.notes||'')}"></label></div>
     ${e.id?`<button type="button" class="btn danger" data-del style="align-self:flex-start">Supprimer cet équipement</button>`:''}`,
-  async f=>{ const d={code:f.code.value.trim(), nom:f.nom.value.trim(), usine:f.usine.value, type:f.type.value.trim(), etat:f.etat.value, marque:f.marque.value.trim(), serie:f.serie.value.trim(), fournisseur:f.fournisseur.value.trim(), dateAchat:f.dateAchat.value, prixAchat:num(f.prixAchat.value), amortAns:num(f.amortAns.value), notes:f.notes.value.trim()};
+  async f=>{ const d={code:f.code.value.trim(), nom:f.nom.value.trim(), usine:f.usine.value, type:f.type.value.trim(), etat:f.etat.value, marque:f.marque.value.trim(), serie:f.serie.value.trim(), fournisseur:f.fournisseur.value.trim(), dateAchat:f.dateAchat.value, prixAchat:num(f.prixAchat.value), amortAns:num(f.amortAns.value), carburant:f.carburant.value, compteurUnite:f.compteurUnite.value, notes:f.notes.value.trim()};
     if(e.id) await db.collection('stock_equipements').doc(e.id).update(d); else await db.collection('stock_equipements').add(d); toast('Équipement enregistré'); });
   const del=document.querySelector('dialog [data-del]');
   if(del) del.onclick=async()=>{ if(!confirm('Supprimer cet équipement ? Les mouvements passés restent enregistrés.')) return; await db.collection('stock_equipements').doc(e.id).delete(); document.querySelector('dialog').close(); toast('Équipement supprimé'); };
@@ -728,6 +890,8 @@ async function act(a){
   if(k==='import') return formImport();
   if(k==='new-eq') return formEq();
   if(k==='edit-eq') return formEq(eqById(id));
+  if(k==='new-carb') return formCarb();
+  if(k==='edit-carb') return formCarb(S.carb.find(x=>x.id===id));
   if(k==='del-art'){ const a=artById(id); const n=S.mvts.filter(m=>m.articleId===id).length;
     if(n){ if(!confirm(`« ${a.designation} » a ${n} mouvement(s). Il sera désactivé (masqué) pour garder l'historique. Continuer ?`)) return; await db.collection('stock_articles').doc(id).update({actif:false}); toast('Article désactivé'); }
     else { if(!confirm(`Supprimer définitivement « ${a.designation} » ?`)) return; await db.collection('stock_articles').doc(id).delete(); toast('Article supprimé'); go('articles'); } return; }
@@ -749,6 +913,7 @@ async function act(a){
   if(k==='export-art'){ const A=S.A; csvDownload(`stock_articles_${today_}.csv`,[['Référence','Désignation','Type','Catégorie','Emplacement','Unité','Stock','Stock min','Point de commande','Conso/mois','Autonomie (j)','Prix unitaire','Valeur','Fournisseur','Délai (j)','État'],...Object.values(A.res).filter(r=>r.a.actif!==false).map(r=>[r.a.ref,r.a.designation,TYPES[r.a.type],r.a.categorie,r.a.emplacement,r.a.unite,r.q,r.a.stockMin,nf1.format(r.pointCmd),nf1.format(r.cm),isFinite(r.autonomie)?Math.floor(r.autonomie):'',r.a.prixUnitaire,Math.round(r.q*num(r.a.prixUnitaire)),r.a.fournisseur,r.a.delaiJours,STAT[r.statut][1]])]); return; }
   if(k==='export-mvt'){ csvDownload(`stock_mouvements_${today_}.csv`,[['Date','Type','Référence','Article','Quantité','Pris par','Service','Motif','Raison','Équipement','Prix unitaire','Fournisseur','Facture','Note','Saisi par'],...S.mvts.map(m=>{const a=artById(m.articleId)||{}; return [m.date,m.type,a.ref,a.designation,m.type==='sortie'?-num(m.quantite):num(m.quantite),m.prisPar||m.demandeur||'',m.service||'',m.motif,m.raison||'',m.equipementId?eqName(m.equipementId):'',m.prixUnitaire,m.fournisseur,m.facture,m.note,m.par];})]); return; }
   if(k==='export-eq'){ csvDownload(`stock_equipements_${today_}.csv`,[['Code','Équipement','Usine','Type','État','Marque / modèle','N° de série','Fournisseur','Date d\'achat','Prix d\'achat','Amortissement (ans)','Valeur nette'],...S.eqs.map(e=>[e.code,e.nom,e.usine,e.type,e.etat||'En service',e.marque,e.serie,e.fournisseur,e.dateAchat,e.prixAchat,e.amortAns,Math.round(vnc(e))])]); return; }
+  if(k==='export-carb'){ csvDownload(`carburant_${today_}.csv`,[['Date','Engin','Carburant','Compteur','Unité','Litres','Prix du litre','Montant','Travail effectué','Consommation','Unité conso.','Travaux','Détail','Servi à','Note','Saisi par'],...carbCalc().map(x=>[x.r.date,eqName(x.id),x.r.carburant,x.r.compteur||'',x.u,String(x.r.litres).replace('.',','),x.r.prixLitre||'',Math.round(x.cout)||'',x.w!=null?nf1.format(x.w):'',x.rate!=null?nf2.format(x.rate):'',rateUnit(x.u),x.r.travaux,x.r.detail,x.r.servi,x.r.note,x.r.par])]); return; }
   if(k==='export-ana'){ const A=S.A; csvDownload(`analyse_usure_${today_}.csv`,[['ABC','Référence','Article','Consommé','Nb sorties','Coût','Conso/mois','Durée de vie moy. (j)','Stock','Autonomie (j)','Rupture prévue','État'],...Object.values(A.res).filter(r=>r.qOut>0).sort((x,y)=>y.val-x.val).map(r=>[r.abc,r.a.ref,r.a.designation,r.qOut,r.n,Math.round(r.val),nf1.format(r.cm),r.intervalle?Math.round(r.intervalle):'',r.q,isFinite(r.autonomie)?Math.floor(r.autonomie):'',r.rupture||'',STAT[r.statut][1]])]); return; }
   if(k==='export-cmd'){ const A=S.A; csvDownload(`a_commander_${today_}.csv`,[['Fournisseur','Référence','Article','Stock','Point de commande','Conso/mois','Délai (j)','Rupture prévue','Quantité conseillée','Prix unitaire','Montant','État'],...Object.values(A.res).filter(r=>['rupture','commander','bientot'].includes(r.statut)).map(r=>[r.a.fournisseur,r.a.ref,r.a.designation,r.q,nf1.format(r.pointCmd),nf1.format(r.cm),r.a.delaiJours,r.rupture||'',r.suggere,r.a.prixUnitaire,Math.round(r.suggere*num(r.a.prixUnitaire)),STAT[r.statut][1]])]); return; }
 }

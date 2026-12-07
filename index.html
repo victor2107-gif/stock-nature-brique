@@ -750,8 +750,8 @@ VIEWS.utilisateurs = A => {
     <td><select class="in" style="width:auto" data-urole="${u.uid}" ${me?'disabled title="Vous ne pouvez pas modifier vos propres droits"':''}>${Object.entries(RS).map(([k,v])=>`<option value="${k}" ${k===r?'selected':''}>${v}</option>`).join('')}</select><div class="hint">${RS_DESC[r]||''}</div></td>
     <td>${u.stockSeul?'<span class="pill">Stock uniquement</span>':`<span class="pill good">ERP + stock</span><div class="hint">rôle ERP : ${esc(u.role||'—')}</div>`}</td>
     <td>${u.actif===false?'<span class="pill crit">Désactivé</span>':'<span class="pill good">Actif</span>'}</td>
-    <td>${u.email?`<button class="btn sm ghost" data-act="reset-user:${u.uid}" title="Envoyer un e-mail pour choisir un nouveau mot de passe">Mot de passe…</button>`:''}</td></tr>`; }).join('')}</tbody></table></div>
-  <p class="hint">« Lecture et écriture » : peut enregistrer des entrées, des sorties, des pleins de carburant et des inventaires. « Lecture seule » : voit tout mais ne peut rien modifier. Un compte désactivé dans l'ERP ne peut plus se connecter nulle part.</p></div>`;
+    <td>${u.email?`<button class="btn sm ghost" data-act="reset-user:${u.uid}" title="Envoyer un e-mail pour choisir un nouveau mot de passe">Mot de passe…</button>`:''}${u.stockSeul&&!me?` <button class="btn sm ghost" style="color:var(--crit,#b42318)" data-act="del-user:${u.uid}" title="Supprimer ce compte du stock">Supprimer</button>`:''}</td></tr>`; }).join('')}</tbody></table></div>
+  <p class="hint">« Lecture et écriture » : peut enregistrer des entrées, des sorties, des pleins de carburant et des inventaires. « Lecture seule » : voit tout mais ne peut rien modifier. Un compte désactivé dans l'ERP ne peut plus se connecter nulle part. « Supprimer » n'existe que pour les comptes « Stock uniquement » ; pour retirer le stock à un compte de l'ERP, choisissez « Pas d'accès au stock ».</p></div>`;
 };
 VIEWS.utilisateurs.after = () => document.querySelectorAll('[data-urole]').forEach(s=>s.onchange=async()=>{
   const u=S.users.find(x=>x.uid===s.dataset.urole);
@@ -776,7 +776,7 @@ function formUser(){
     const sa=secondaryAuth(); let cred;
     const pwd=f.pwd.value; if(pwd.length<6) throw new Error('Le mot de passe provisoire doit faire au moins 6 caractères.');
     try{ cred=await sa.createUserWithEmailAndPassword(email, pwd); }
-    catch(e){ if(e.code==='auth/weak-password') throw new Error('Mot de passe trop faible : au moins 6 caractères.'); if(e.code==='auth/email-already-in-use') throw new Error("Cette adresse a déjà un compte de connexion, mais il n'est pas dans la liste des utilisateurs. Ajoutez-le depuis l'ERP, ou utilisez une autre adresse."); if(e.code==='auth/invalid-email') throw new Error('Adresse e-mail invalide.'); throw e; }
+    catch(e){ if(e.code==='auth/weak-password') throw new Error('Mot de passe trop faible : au moins 6 caractères.'); if(e.code==='auth/email-already-in-use') throw new Error("Cette adresse a déjà un compte de connexion (par exemple un compte supprimé). Effacez-la d'abord dans la console Firebase, rubrique Authentication > Utilisateurs, puis recommencez."); if(e.code==='auth/invalid-email') throw new Error('Adresse e-mail invalide.'); throw e; }
     await db.doc('utilisateurs/'+cred.user.uid).set({nom, email, role:'lecture', roleStock:f.rs.value, stockSeul:true, actif:true, creePar:S.user.nom, creeLe:Date.now()});
     if(f.mail.checked){ try{ await sa.sendPasswordResetEmail(email); }catch(e){} }
     await sa.signOut();
@@ -960,6 +960,12 @@ async function act(a){
   if(k==='edit-eq') return formEq(eqById(id));
   if(k==='new-carb') return formCarb();
   if(k==='new-user') return formUser();
+  if(k==='del-user'){ const u=S.users.find(x=>x.uid===id); if(!u) return;
+    if(!u.stockSeul||u.uid===S.user.uid){ alert("Ce compte ne peut pas être supprimé d'ici."); return; }
+    if(!confirm(`Supprimer le compte de ${u.nom||u.email} (${u.email}) ?\n\nLa personne ne pourra plus se connecter au stock. L'historique de ses entrées et sorties est conservé.`)) return;
+    try{ await db.doc('utilisateurs/'+u.uid).delete(); toast(`Compte supprimé : ${u.nom||u.email}`); }
+    catch(e){ alert(e.code==='permission-denied'?'Suppression refusée : les règles Firestore ne le permettent pas.':(e.message||e)); }
+    return; }
   if(k==='reset-user'){ const u=S.users.find(x=>x.uid===id); if(!confirm(`Envoyer à ${u.email} un e-mail pour choisir un nouveau mot de passe ?`)) return; await firebase.auth().sendPasswordResetEmail(u.email); toast('E-mail envoyé à '+u.email); return; }
   if(k==='edit-carb') return formCarb(S.carb.find(x=>x.id===id));
   if(k==='del-art'){ const a=artById(id); const n=S.mvts.filter(m=>m.articleId===id).length;

@@ -765,21 +765,29 @@ function formUser(){
   dialog(`<h2>Nouvel utilisateur du stock</h2><div class="grid2">
     <label class="f">Nom et prénom *<input class="in" name="nom" required placeholder="ex. Koffi Mensah"></label>
     <label class="f">Adresse e-mail *<input class="in" name="email" type="email" required placeholder="ex. koffi@naturebrique.com"></label>
-    <label class="f span2">Droit sur le stock *<select class="in" name="rs">${['utilisateur','lecture','admin'].map(k=>`<option value="${k}">${RS[k]} — ${RS_DESC[k]}</option>`).join('')}</select></label></div>
-    <p class="hint">Le compte est créé, puis la personne reçoit un e-mail pour choisir son mot de passe (pensez à vérifier les courriers indésirables). Elle se connecte ensuite sur la page du stock avec cet e-mail.</p>`,
+    <label class="f span2">Droit sur le stock *<select class="in" name="rs">${['utilisateur','lecture','admin'].map(k=>`<option value="${k}">${RS[k]} — ${RS_DESC[k]}</option>`).join('')}</select></label>
+    <label class="f span2">Mot de passe provisoire * (6 caractères minimum)<div style="display:flex;gap:6px"><input class="in" name="pwd" required minlength="6" autocomplete="new-password" style="flex:1"><button type="button" class="btn ghost" data-gen>Générer</button></div></label>
+    <label class="f span2" style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" name="mail"> Envoyer aussi un e-mail pour qu'elle choisisse son propre mot de passe</label></div>
+    <p class="hint">Donnez à la personne son e-mail et ce mot de passe provisoire : elle peut se connecter tout de suite. Elle pourra le changer plus tard avec « Mot de passe oublié ? » sur la page de connexion.</p>`,
   async (f,er)=>{
     const email=f.email.value.trim().toLowerCase(), nom=f.nom.value.trim();
     const ex=(S.users||[]).find(u=>(u.email||'').toLowerCase()===email);
     if(ex) throw new Error(`Ce compte existe déjà (${ex.nom||email}). Changez simplement son droit dans la liste.`);
     const sa=secondaryAuth(); let cred;
-    const pwd=Array.from(crypto.getRandomValues(new Uint8Array(18)),b=>'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b%56]).join('')+'#7';
+    const pwd=f.pwd.value; if(pwd.length<6) throw new Error('Le mot de passe provisoire doit faire au moins 6 caractères.');
     try{ cred=await sa.createUserWithEmailAndPassword(email, pwd); }
-    catch(e){ if(e.code==='auth/email-already-in-use') throw new Error("Cette adresse a déjà un compte de connexion, mais il n'est pas dans la liste des utilisateurs. Ajoutez-le depuis l'ERP, ou utilisez une autre adresse."); if(e.code==='auth/invalid-email') throw new Error('Adresse e-mail invalide.'); throw e; }
+    catch(e){ if(e.code==='auth/weak-password') throw new Error('Mot de passe trop faible : au moins 6 caractères.'); if(e.code==='auth/email-already-in-use') throw new Error("Cette adresse a déjà un compte de connexion, mais il n'est pas dans la liste des utilisateurs. Ajoutez-le depuis l'ERP, ou utilisez une autre adresse."); if(e.code==='auth/invalid-email') throw new Error('Adresse e-mail invalide.'); throw e; }
     await db.doc('utilisateurs/'+cred.user.uid).set({nom, email, role:'lecture', roleStock:f.rs.value, stockSeul:true, actif:true, creePar:S.user.nom, creeLe:Date.now()});
-    try{ await sa.sendPasswordResetEmail(email); }catch(e){}
+    if(f.mail.checked){ try{ await sa.sendPasswordResetEmail(email); }catch(e){} }
     await sa.signOut();
-    toast(`Compte créé : un e-mail a été envoyé à ${email}`);
+    const d2=document.createElement('dialog');
+    d2.innerHTML=`<h2>Compte créé</h2><p>Transmettez ces informations à <b>${esc(nom)}</b> :</p>
+      <div class="card mono" style="user-select:all">Adresse : ${esc(location.origin+location.pathname)}<br>E-mail : ${esc(email)}<br>Mot de passe : ${esc(pwd)}</div>
+      <p class="hint">Ce mot de passe ne sera plus affiché après fermeture de cette fenêtre.</p><div class="foot"><button class="btn primary" data-ok>Fermer</button></div>`;
+    document.body.appendChild(d2); d2.showModal(); d2.querySelector('[data-ok]').onclick=()=>d2.close(); d2.addEventListener('close',()=>d2.remove());
   });
+  const dlg=[...document.querySelectorAll('dialog')].pop(), g=dlg&&dlg.querySelector('[data-gen]');
+  if(g) g.onclick=()=>{ dlg.querySelector('[name=pwd]').value=Array.from(crypto.getRandomValues(new Uint8Array(8)),b=>'abcdefghijkmnpqrstuvwxyz23456789'[b%32]).join(''); };
 }
 
 /* Paramètres */
